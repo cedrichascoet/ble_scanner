@@ -6,6 +6,8 @@ expiry_time = 60
 # Minimum seconds between attribute (RSSI, last_seen) updates while present
 attr_interval = 30
 # Optional: what to do when no advertisement arrives from ANY device (seconds)
+# Restart the scan if BlueZ confirms that it stopped scanning
+stop_timeout = 15
 # Stop publishing not_home
 blind_timeout = 30
 # Restart the scan

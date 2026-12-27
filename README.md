@@ -49,6 +49,8 @@ expiry_time = 60
 # Minimum seconds between attribute updates while present
 attr_interval = 30
 # Optional: what to do when no advertisement arrives from ANY device (seconds)
+# Restart the scan if BlueZ confirms that it stopped scanning
+stop_timeout = 15
 # Stop publishing not_home
 blind_timeout = 30
 # Restart the scan
@@ -81,6 +83,7 @@ Comments must be on their own line: `key = value  # comment` makes the comment p
 | `scan_duration`  | bluetooth  | How often (in seconds) the expiry check runs; scanning itself is continuous |
 | `expiry_time`    | bluetooth  | Seconds without detection before marking as `not_home` (default: 60) |
 | `attr_interval`  | bluetooth  | Minimum seconds between attribute updates while a device is present (default: 30); `home` itself is always published at once |
+| `stop_timeout`   | bluetooth  | Seconds without any advertisement, while BlueZ reports that it is not scanning, before the scan is restarted (default: 15) |
 | `blind_timeout`  | bluetooth  | Seconds without any advertisement before `not_home` is no longer published (default: 30) |
 | `stall_timeout`  | bluetooth  | Seconds without any advertisement before the scan is restarted (default: 120) |
 | `reset_timeout`  | bluetooth  | Seconds without any advertisement before exiting with code 75 to reset Bluetooth (default: 600) |
@@ -152,11 +155,16 @@ BlueZ can silently stop scanning (`bluetoothctl show` reports `Discovering: no`)
 
 | Silence | Setting | Action |
 |---------|---------|--------|
+| 15 s  | `stop_timeout` | Only if BlueZ reports `Discovering: no` all that time: restart the scan. If it still reports `no` at `stall_timeout`, reset Bluetooth at once (exit code 75) |
 | 30 s  | `blind_timeout` | Stop publishing `not_home`: absences can no longer be trusted |
 | 120 s | `stall_timeout` | Restart the scan, then again every `stall_timeout` while the silence lasts |
 | 600 s | `reset_timeout` | Exit with code 75: `ExecStopPost` in the unit file restarts `bluetooth`, then systemd restarts the scanner |
 
-The last step needs the provided unit file. Run by hand, the script just exits.
+When advertisements resume after `blind_timeout` or more, every device gets a fresh `expiry_time` before it can be marked `not_home`.
+
+The BlueZ check reads adapter `hci0` over D-Bus with `dbus_fast`, which recent versions of bleak install. If it is unavailable, the other timers still apply.
+
+The Bluetooth reset needs the provided unit file. Run by hand, the script just exits.
 
 On shutdown only `offline` is published, not `not_home`, so a restart does not look like someone leaving home.
 

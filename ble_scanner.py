@@ -18,6 +18,13 @@ from datetime import datetime, timezone
 from bleak import BleakScanner
 import paho.mqtt.client as mqtt
 
+try:
+    # Installed with recent versions of bleak. Without it, only the timers below apply.
+    from dbus_fast import BusType, Message, MessageType
+    from dbus_fast.aio import MessageBus
+except ImportError:
+    MessageBus = None
+
 # --- Load configuration ---
 # Every file found is read; later ones override earlier ones.
 _CONF_SEARCH = [
@@ -35,6 +42,7 @@ SCAN_DURATION = _cfg.getfloat("bluetooth", "scan_duration", fallback=2.0)
 EXPIRY_TIME   = _cfg.getfloat("bluetooth", "expiry_time", fallback=60.0)
 ATTR_INTERVAL = _cfg.getfloat("bluetooth", "attr_interval", fallback=30.0)
 # No advertisement from ANY device: BlueZ silently stopped scanning.
+STOP_TIMEOUT  = _cfg.getfloat("bluetooth", "stop_timeout", fallback=15.0)    # restart the scan if BlueZ confirms it stopped
 BLIND_TIMEOUT = _cfg.getfloat("bluetooth", "blind_timeout", fallback=30.0)   # stop trusting absences
 STALL_TIMEOUT = _cfg.getfloat("bluetooth", "stall_timeout", fallback=120.0)  # restart the scan
 RESET_TIMEOUT = _cfg.getfloat("bluetooth", "reset_timeout", fallback=600.0)  # exit: systemd resets Bluetooth
@@ -69,6 +77,45 @@ last_attr: dict[str, float] = {}
 
 class ScannerStalled(Exception):
     """Restarting the scan did not help: Bluetooth itself needs a reset."""
+
+
+class DiscoveryMonitor:
+    """Asks BlueZ whether it is scanning (the adapter's Discovering property)."""
+
+    def __init__(self):
+        self._bus = None
+        # "no" means nothing until "yes" was seen once: bleak may be using
+        # another adapter than hci0.
+        self.trusted = False
+
+    async def _query(self) -> bool:
+        if self._bus is None or not self._bus.connected:
+            self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        reply = await self._bus.call(Message(
+            destination="org.bluez",
+            path="/org/bluez/hci0",
+            interface="org.freedesktop.DBus.Properties",
+            member="Get",
+            signature="ss",
+            body=["org.bluez.Adapter1", "Discovering"],
+        ))
+        if reply.message_type != MessageType.METHOD_RETURN:
+            raise RuntimeError(reply.error_name)
+        return bool(reply.body[0].value)
+
+    async def stopped(self) -> bool:
+        """True only if BlueZ reliably says it is not scanning."""
+        if MessageBus is None:
+            return False
+        try:
+            discovering = await asyncio.wait_for(self._query(), timeout=5)
+        except Exception as exc:
+            log.debug("BlueZ query: %s", exc or type(exc).__name__)
+            return False
+        if discovering and not self.trusted:
+            log.info("BlueZ scan state available")
+            self.trusted = True
+        return self.trusted and not discovering
 
 
 def state_topic(nickname: str) -> str:
@@ -160,12 +207,15 @@ async def scan_loop(client: mqtt.Client):
         last_attr[mac] = time.monotonic()
 
     def detection_callback(device, advertisement_data):
-        nonlocal last_adv
-        last_adv = time.monotonic()
+        nonlocal last_adv, started
+        now = time.monotonic()
+        # Hearing again after a blind period: give everyone a fresh delay.
+        if now - last_adv >= BLIND_TIMEOUT:
+            started = now
+        last_adv = now
         mac = device.address.upper()
         if mac in DEVICES:
             nick = DEVICES[mac]
-            now = time.monotonic()
             last_seen[mac] = now
             last_rssi[mac] = advertisement_data.rssi
             arriving = last_state.get(mac) != "home"
@@ -182,6 +232,9 @@ async def scan_loop(client: mqtt.Client):
     # everyone to not_home before the first advertisement arrives.
     started = time.monotonic()
     last_adv = started   # last advertisement from any device
+    monitor = DiscoveryMonitor()
+    if MessageBus is None:
+        log.warning("dbus_fast not found: stalled scans are detected by silence only")
 
     while True:
         scanner = None
@@ -190,10 +243,26 @@ async def scan_loop(client: mqtt.Client):
             await asyncio.wait_for(scanner.start(), timeout=20)
             # While blind we cannot tell who left: give everyone a fresh delay.
             started = time.monotonic()
+            stopped_since = None
             while True:
                 await asyncio.sleep(SCAN_DURATION)
+                # No need to ask BlueZ while advertisements keep coming.
+                if monitor.trusted and time.monotonic() - last_adv < SCAN_DURATION:
+                    stopped = False
+                else:
+                    stopped = await monitor.stopped()
                 now = time.monotonic()
                 silence = now - last_adv
+                # BlueZ may pause for a few seconds: only a lasting stop counts.
+                if not stopped:
+                    stopped_since = None
+                elif stopped_since is None:
+                    stopped_since = now
+                if stopped_since is not None and min(silence, now - stopped_since) >= STOP_TIMEOUT:
+                    if silence >= STALL_TIMEOUT:
+                        raise ScannerStalled(f"BlueZ still not scanning after {silence:.0f}s")
+                    log.warning("BlueZ stopped scanning, restarting the scan")
+                    break
                 if silence >= RESET_TIMEOUT:
                     break
                 if silence >= STALL_TIMEOUT and now - started >= STALL_TIMEOUT:
@@ -208,7 +277,7 @@ async def scan_loop(client: mqtt.Client):
                         publish_state(mac, nick, "not_home")
                     else:
                         log.debug("[%s] seen RSSI=%s", nick, last_rssi.get(mac))
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ScannerStalled):
             raise
         except Exception as exc:
             task = asyncio.current_task()

@@ -34,6 +34,11 @@ if not _loaded:
 SCAN_DURATION = _cfg.getfloat("bluetooth", "scan_duration", fallback=2.0)
 EXPIRY_TIME   = _cfg.getfloat("bluetooth", "expiry_time", fallback=60.0)
 ATTR_INTERVAL = _cfg.getfloat("bluetooth", "attr_interval", fallback=30.0)
+# No advertisement from ANY device: BlueZ silently stopped scanning.
+BLIND_TIMEOUT = _cfg.getfloat("bluetooth", "blind_timeout", fallback=30.0)   # stop trusting absences
+STALL_TIMEOUT = _cfg.getfloat("bluetooth", "stall_timeout", fallback=120.0)  # restart the scan
+RESET_TIMEOUT = _cfg.getfloat("bluetooth", "reset_timeout", fallback=600.0)  # exit: systemd resets Bluetooth
+STALL_EXIT_CODE = 75  # also used by ExecStopPost in ble_scanner.service
 
 if not _cfg.has_section("devices") or not _cfg.items("devices"):
     print("ERROR: no [devices] entries in config", file=sys.stderr)
@@ -60,6 +65,10 @@ last_seen: dict[str, float] = {}
 last_rssi: dict[str, int] = {}
 last_state: dict[str, str] = {}
 last_attr: dict[str, float] = {}
+
+
+class ScannerStalled(Exception):
+    """Restarting the scan did not help: Bluetooth itself needs a reset."""
 
 
 def state_topic(nickname: str) -> str:
@@ -151,6 +160,8 @@ async def scan_loop(client: mqtt.Client):
         last_attr[mac] = time.monotonic()
 
     def detection_callback(device, advertisement_data):
+        nonlocal last_adv
+        last_adv = time.monotonic()
         mac = device.address.upper()
         if mac in DEVICES:
             nick = DEVICES[mac]
@@ -170,20 +181,33 @@ async def scan_loop(client: mqtt.Client):
     # Unseen devices count as seen at startup, so a restart does not flap
     # everyone to not_home before the first advertisement arrives.
     started = time.monotonic()
+    last_adv = started   # last advertisement from any device
 
     while True:
+        scanner = None
         try:
-            async with BleakScanner(detection_callback=detection_callback):
-                while True:
-                    await asyncio.sleep(SCAN_DURATION)
-                    now = time.monotonic()
-                    for mac, nick in DEVICES.items():
-                        elapsed = now - last_seen.get(mac, started)
-                        if elapsed >= EXPIRY_TIME:
-                            log.debug("[%s] not seen (%.0fs ago)", nick, elapsed)
-                            publish_state(mac, nick, "not_home")
-                        else:
-                            log.debug("[%s] seen RSSI=%s", nick, last_rssi.get(mac))
+            scanner = BleakScanner(detection_callback=detection_callback)
+            await asyncio.wait_for(scanner.start(), timeout=20)
+            # While blind we cannot tell who left: give everyone a fresh delay.
+            started = time.monotonic()
+            while True:
+                await asyncio.sleep(SCAN_DURATION)
+                now = time.monotonic()
+                silence = now - last_adv
+                if silence >= RESET_TIMEOUT:
+                    break
+                if silence >= STALL_TIMEOUT and now - started >= STALL_TIMEOUT:
+                    log.warning("No advertisement for %.0fs, restarting the scan", silence)
+                    break
+                if silence >= BLIND_TIMEOUT:
+                    continue
+                for mac, nick in DEVICES.items():
+                    elapsed = now - max(last_seen.get(mac, started), started)
+                    if elapsed >= EXPIRY_TIME:
+                        log.debug("[%s] not seen (%.0fs ago)", nick, elapsed)
+                        publish_state(mac, nick, "not_home")
+                    else:
+                        log.debug("[%s] seen RSSI=%s", nick, last_rssi.get(mac))
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -191,13 +215,20 @@ async def scan_loop(client: mqtt.Client):
             if task is not None and task.cancelling():
                 log.info("Scan stopped")
                 raise asyncio.CancelledError() from exc
-            log.error("Scan error: %s", exc)
-            if "powered" in str(exc).lower() or "adapter" in str(exc).lower():
-                log.info("Waiting 10s for Bluetooth adapter...")
+            log.error("Scan error: %s", exc or type(exc).__name__)
             await asyncio.sleep(10)
+        finally:
+            if scanner is not None:
+                try:
+                    await asyncio.wait_for(scanner.stop(), timeout=10)
+                except Exception as exc:
+                    log.debug("Scan stop: %s", exc or type(exc).__name__)
+        silence = time.monotonic() - last_adv
+        if silence >= RESET_TIMEOUT:
+            raise ScannerStalled(f"no advertisement for {silence:.0f}s")
 
 
-async def main():
+async def main() -> int:
     # Connects in the background; on_connect resends whatever was missed.
     client = mqtt_connect()
 
@@ -212,22 +243,29 @@ async def main():
         loop.add_signal_handler(sig, _signal_handler)
 
     scan_task = asyncio.create_task(scan_loop(client))
-    await stop.wait()
+    stop_task = asyncio.create_task(stop.wait())
+    await asyncio.wait({scan_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+    stop_task.cancel()
     scan_task.cancel()
+    exit_code = 0
     try:
         await scan_task
     except asyncio.CancelledError:
         pass
+    except ScannerStalled as exc:
+        log.error("Scanner stalled (%s), exiting for a Bluetooth reset", exc)
+        exit_code = STALL_EXIT_CODE
 
     # Wait for the last messages to leave before disconnecting, or they are lost.
-    infos = [client.publish(state_topic(nick), "not_home", retain=True) for nick in DEVICES.values()]
-    infos.append(client.publish(AVAILABILITY_TOPIC, "offline", retain=True))
+    # Only "offline": a restart must not look like everyone leaving home.
+    infos = [client.publish(AVAILABILITY_TOPIC, "offline", retain=True)]
     for info in infos:
         if info.rc == mqtt.MQTT_ERR_SUCCESS:
             info.wait_for_publish(timeout=2)
     client.disconnect()
     client.loop_stop()
+    return exit_code
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    sys.exit(asyncio.run(main()))

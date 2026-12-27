@@ -5,6 +5,13 @@ scan_duration = 2.0
 expiry_time = 60
 # Minimum seconds between attribute (RSSI, last_seen) updates while present
 attr_interval = 30
+# Optional: what to do when no advertisement arrives from ANY device (seconds)
+# Stop publishing not_home
+blind_timeout = 30
+# Restart the scan
+stall_timeout = 120
+# Exit with code 75, so that systemd restarts Bluetooth
+reset_timeout = 600
 
 [devices]
 # mac = nickname  (nickname is used in MQTT topic and HA entity name)

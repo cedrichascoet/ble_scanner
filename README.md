@@ -11,6 +11,7 @@ Lightweight Python script that continuously scans for BLE devices on a Raspberry
 - Publishes `home` / `not_home` state + JSON attributes (RSSI, last seen, MAC) — attributes only sent when device is present, at most every `attr_interval` seconds
 - Availability via MQTT last will: if the Pi crashes or drops off the network, Home Assistant shows the trackers as unavailable instead of a stale state
 - No flapping on restart: devices get the full `expiry_time` after startup before being marked `not_home`
+- Recovers by itself when BlueZ silently stops scanning (see [Stalled scans](#stalled-scans))
 - Runs as an unprivileged, sandboxed system user (no root needed)
 - Time-based expiry: marks a device away only after it has not been seen for a configurable duration
 - Graceful shutdown on SIGINT / SIGTERM
@@ -47,6 +48,13 @@ scan_duration = 2.0
 expiry_time = 60
 # Minimum seconds between attribute updates while present
 attr_interval = 30
+# Optional: what to do when no advertisement arrives from ANY device (seconds)
+# Stop publishing not_home
+blind_timeout = 30
+# Restart the scan
+stall_timeout = 120
+# Exit with code 75, so that systemd restarts Bluetooth
+reset_timeout = 600
 
 [devices]
 # mac = nickname  (nickname used in MQTT topic and HA entity name)
@@ -73,6 +81,9 @@ Comments must be on their own line: `key = value  # comment` makes the comment p
 | `scan_duration`  | bluetooth  | How often (in seconds) the expiry check runs; scanning itself is continuous |
 | `expiry_time`    | bluetooth  | Seconds without detection before marking as `not_home` (default: 60) |
 | `attr_interval`  | bluetooth  | Minimum seconds between attribute updates while a device is present (default: 30); `home` itself is always published at once |
+| `blind_timeout`  | bluetooth  | Seconds without any advertisement before `not_home` is no longer published (default: 30) |
+| `stall_timeout`  | bluetooth  | Seconds without any advertisement before the scan is restarted (default: 120) |
+| `reset_timeout`  | bluetooth  | Seconds without any advertisement before exiting with code 75 to reset Bluetooth (default: 600) |
 | `mac = nickname` | devices    | One entry per device; nickname used in MQTT topic and HA entity name |
 | `host`           | mqtt       | MQTT broker IP or hostname                    |
 | `port`           | mqtt       | MQTT broker port                              |
@@ -134,6 +145,22 @@ sudo systemctl restart ble_scanner  # restart
 sudo systemctl stop ble_scanner     # stop
 sudo journalctl -u ble_scanner -f   # follow logs
 ```
+
+## Stalled scans
+
+BlueZ can silently stop scanning (`bluetoothctl show` reports `Discovering: no`) while the service stays active. To detect this, the scanner watches advertisements from **any** device, not only the tracked ones. When none arrives for:
+
+| Silence | Setting | Action |
+|---------|---------|--------|
+| 30 s  | `blind_timeout` | Stop publishing `not_home`: absences can no longer be trusted |
+| 120 s | `stall_timeout` | Restart the scan, then again every `stall_timeout` while the silence lasts |
+| 600 s | `reset_timeout` | Exit with code 75: `ExecStopPost` in the unit file restarts `bluetooth`, then systemd restarts the scanner |
+
+The last step needs the provided unit file. Run by hand, the script just exits.
+
+On shutdown only `offline` is published, not `not_home`, so a restart does not look like someone leaving home.
+
+**Limitation:** this assumes some other BLE device is usually in range. If the tracked devices are the only ones advertising, their departure looks like a stalled scan and `not_home` is not published.
 
 ## Home Assistant
 

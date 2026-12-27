@@ -7,6 +7,8 @@ Wants=network-online.target bluetooth.target sys-subsystem-bluetooth-devices-hci
 ExecStart=/usr/bin/python3 /opt/ble_scanner/ble_scanner.py
 Restart=always
 RestartSec=5
+# Exit code 75 = scan stuck: reset Bluetooth ("+" runs this line as root).
+ExecStopPost=+/bin/sh -c 'if [ "$EXIT_STATUS" = "75" ]; then systemctl --no-block restart bluetooth; fi'
 
 # No root needed: bleak talks to BlueZ over D-Bus, which Debian opens to the
 # bluetooth group. Create the user with:
